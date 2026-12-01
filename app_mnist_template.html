@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Digit AI v2 – MNIST 28×28</title>
+<style>
+  :root { --bg:#f6f5f1; --card:#fff; --ink:#1c1c1a; --muted:#6b6a64; --accent:#3b5bdb; --bar:#e4e3dd; --border:#dddcd5; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --card:#222221; --ink:#f0efe9; --muted:#9a998f; --accent:#7c95ff; --bar:#33332f; --border:#3a3a36; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--ink); }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 28px 18px 48px; }
+  h1 { margin:0 0 4px; font-size: 26px; }
+  .sub { color:var(--muted); margin:0 0 22px; }
+  .grid { display:grid; grid-template-columns: 300px 1fr; gap:22px; }
+  @media (max-width:700px){ .grid { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; }
+  canvas#pad { width:100%; aspect-ratio:1; background:#000; border-radius:10px; touch-action:none; cursor:crosshair; display:block; }
+  .row { display:flex; gap:10px; margin-top:12px; align-items:center; }
+  button { background:var(--accent); color:#fff; border:0; padding:9px 16px; border-radius:8px; font-size:14px; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--ink); border:1px solid var(--border); }
+  .big { font-size: 84px; font-weight:700; line-height:1; margin:0; }
+  .conf { color:var(--muted); margin:4px 0 14px; }
+  .bars { display:grid; gap:6px; }
+  .bar { display:grid; grid-template-columns: 18px 1fr 52px; align-items:center; gap:8px; font-size:13px; }
+  .track { background:var(--bar); height:12px; border-radius:6px; overflow:hidden; }
+  .fill { height:100%; width:0; background:var(--accent); border-radius:6px; transition: width .15s; }
+  .top .fill { background:#2f9e44; }
+  canvas#seen { width:112px; height:112px; image-rendering:pixelated; border-radius:6px; border:1px solid var(--border); background:#000; }
+  .small { font-size:12.5px; color:var(--muted); }
+  .seen { display:flex; gap:12px; align-items:center; margin-top:14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Digit AI v2 · MNIST</h1>
+  <p class="sub">Draw a digit (0–9). The network trained on 60,000 images at 28×28 pixels. Test accuracy: __ACC__.</p>
+  <div class="grid">
+    <div class="card">
+      <canvas id="pad" width="280" height="280"></canvas>
+      <div class="row">
+        <button class="ghost" id="clear">Clear</button>
+        <span class="small">Draw big, one digit, one go.</span>
+      </div>
+      <div class="seen">
+        <canvas id="seen" width="28" height="28"></canvas>
+        <span class="small">What the network sees: your drawing at 28×28 pixels.</span>
+      </div>
+    </div>
+    <div class="card">
+      <p class="big" id="pred">–</p>
+      <p class="conf" id="conf">Draw something to begin</p>
+      <div class="bars" id="bars"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const MODEL = __MODEL_JSON__;
+const N = 28;
+
+// ---------- neural network forward pass ----------
+function dense(x, W, b) {
+  const out = b.slice();
+  for (let i = 0; i < x.length; i++) {
+    const xi = x[i];
+    if (xi === 0) continue;               // most pixels are 0: skip for speed
+    const row = W[i];
+    for (let j = 0; j < out.length; j++) out[j] += xi * row[j];
+  }
+  return out;
+}
+function predict(x) {
+  let h = x;
+  const L = MODEL.W.length;
+  for (let l = 0; l < L; l++) {
+    h = dense(h, MODEL.W[l], MODEL.b[l]);
+    if (l < L - 1) h = h.map(v => Math.max(0, v));
+  }
+  const m = Math.max(...h);
+  const e = h.map(v => Math.exp(v - m));
+  const s = e.reduce((a, b) => a + b, 0);
+  return e.map(v => v / s);
+}
+
+// ---------- UI setup ----------
+const pad = document.getElementById('pad'), ctx = pad.getContext('2d');
+const seen = document.getElementById('seen'), sctx = seen.getContext('2d');
+const barsEl = document.getElementById('bars');
+const barFills = [], barPcts = [], barRows = [];
+for (let d = 0; d < 10; d++) {
+  const r = document.createElement('div'); r.className = 'bar';
+  r.innerHTML = `<span>${d}</span><div class="track"><div class="fill"></div></div><span class="pct">0%</span>`;
+  barsEl.appendChild(r);
+  barRows.push(r); barFills.push(r.querySelector('.fill')); barPcts.push(r.querySelector('.pct'));
+}
+
+function clearPad() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 280, 280);
+  sctx.fillStyle = '#000'; sctx.fillRect(0, 0, N, N);
+  document.getElementById('pred').textContent = '–';
+  document.getElementById('conf').textContent = 'Draw something to begin';
+  barFills.forEach(f => f.style.width = '0'); barPcts.forEach(p => p.textContent = '0%');
+  barRows.forEach(r => r.classList.remove('top'));
+}
+clearPad();
+document.getElementById('clear').onclick = clearPad;
+
+ctx.lineWidth = 20; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#fff';
+let drawing = false, last = null;
+function pos(e) {
+  const r = pad.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * 280 / r.width, y: (e.clientY - r.top) * 280 / r.height };
+}
+pad.addEventListener('pointerdown', e => { drawing = true; last = pos(e); pad.setPointerCapture(e.pointerId); stroke(last, last); });
+pad.addEventListener('pointermove', e => { if (!drawing) return; const p = pos(e); stroke(last, p); last = p; });
+pad.addEventListener('pointerup', () => { drawing = false; });
+function stroke(a, b) {
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  classify();
+}
+
+// ---------- MNIST-style preprocessing ----------
+// 1) crop to bounding box  2) scale to fit a 20x20 box (keep aspect ratio)
+// 3) place in 28x28  4) shift so the centre of mass sits at the centre (14,14)
+function preprocess() {
+  const img = ctx.getImageData(0, 0, 280, 280).data;
+  let minX = 280, minY = 280, maxX = -1, maxY = -1;
+  for (let y = 0; y < 280; y++) for (let x = 0; x < 280; x++) {
+    if (img[(y * 280 + x) * 4] > 40) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < 0) return null;
+  const w = maxX - minX + 1, h = maxY - minY + 1;
+  const scale = 20 / Math.max(w, h);
+  const dw = Math.max(1, Math.round(w * scale)), dh = Math.max(1, Math.round(h * scale));
+
+  const tmp = document.createElement('canvas'); tmp.width = N; tmp.height = N;
+  const t = tmp.getContext('2d');
+  t.fillStyle = '#000'; t.fillRect(0, 0, N, N);
+  t.imageSmoothingEnabled = true; t.imageSmoothingQuality = 'high';
+  t.drawImage(pad, minX, minY, w, h, Math.round((N - dw) / 2), Math.round((N - dh) / 2), dw, dh);
+  const px = t.getImageData(0, 0, N, N).data;
+
+  const g = new Float32Array(N * N);
+  let total = 0, cx = 0, cy = 0;
+  for (let i = 0; i < N * N; i++) {
+    g[i] = px[i * 4] / 255;
+    total += g[i]; cx += g[i] * (i % N); cy += g[i] * Math.floor(i / N);
+  }
+  if (total === 0) return null;
+  cx /= total; cy /= total;
+  const sx = Math.round(13.5 - cx), sy = Math.round(13.5 - cy);
+
+  const out = new Array(N * N).fill(0);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const nx = x + sx, ny = y + sy;
+    if (nx >= 0 && nx < N && ny >= 0 && ny < N) out[ny * N + nx] = g[y * N + x];
+  }
+  return out;
+}
+
+function classify() {
+  const x = preprocess();
+  if (!x) return;
+  const id = sctx.createImageData(N, N);
+  for (let i = 0; i < N * N; i++) { const v = Math.round(x[i] * 255); id.data.set([v, v, v, 255], i * 4); }
+  sctx.putImageData(id, 0, 0);
+
+  const p = predict(x);
+  const best = p.indexOf(Math.max(...p));
+  document.getElementById('pred').textContent = best;
+  document.getElementById('conf').textContent = `Confidence: ${(p[best] * 100).toFixed(1)}%`;
+  p.forEach((v, d) => {
+    barFills[d].style.width = (v * 100) + '%';
+    barPcts[d].textContent = (v * 100).toFixed(0) + '%';
+    barRows[d].classList.toggle('top', d === best);
+  });
+}
+</script>
+</body>
+</html>
